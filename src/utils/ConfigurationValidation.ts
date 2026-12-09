@@ -15,6 +15,7 @@ import {
 import {
   ConfigurationSchema,
   UI_SERVER_ACCESS_POLICY_ENVIRONMENT_VARIABLES,
+  UI_SERVER_TRUSTED_PROXY_HOPS_ENVIRONMENT_VARIABLE,
   UIServerAccessPolicySchema,
 } from './ConfigurationSchema.js'
 import { configurationLogPrefix } from './ConfigurationUtils.js'
@@ -160,24 +161,33 @@ const parseEnvironmentList = (value: string | undefined): string[] =>
     .map(entry => entry.trim())
     .filter(entry => entry !== '')
 
+const DECIMAL_INTEGER_PATTERN = /^\d+$/
+
 /**
- * Apply the `UI_SERVER_*` environment variable overrides listed in
- * `UI_SERVER_ACCESS_POLICY_ENVIRONMENT_VARIABLES` to a UI server access policy.
- * Each variable is a comma-separated list (surrounding whitespace and empty
- * entries are ignored); when it holds at least one entry, it replaces the
- * corresponding configured list. Unset or empty variables leave the configured
- * value unchanged. The resulting policy is validated against the same schema as
- * the configuration file.
+ * Apply the `UI_SERVER_*` environment variable overrides to a UI server access
+ * policy:
+ * - the list variables in `UI_SERVER_ACCESS_POLICY_ENVIRONMENT_VARIABLES` each
+ *   hold a comma-separated list (surrounding whitespace and empty entries are
+ *   ignored); when one holds at least one entry, it replaces the corresponding
+ *   configured list;
+ * - `UI_SERVER_TRUSTED_PROXY_HOPS` holds a non-negative decimal integer
+ *   (surrounding whitespace is ignored) that replaces the configured
+ *   `trustedProxyHops`.
+ *
+ * Unset or empty variables leave the configured value unchanged. The resulting
+ * policy is validated against the same schema as the configuration file.
  * @param accessPolicy - Access policy resolved from defaults and the configuration file
  * @param environment - Environment variables to read (typically `process.env`)
  * @returns The access policy with overrides applied, or `accessPolicy` unchanged when no override is set
- * @throws {BaseError} When an override entry is invalid, naming the variable and the entry
+ * @throws {BaseError} When an override is invalid, naming the variable and the offending value
  */
 export const applyUIServerAccessPolicyEnvironmentOverrides = (
   accessPolicy: UIServerConfiguration['accessPolicy'],
   environment: NodeJS.ProcessEnv
 ): UIServerConfiguration['accessPolicy'] => {
-  const overrides: Partial<Record<UIServerAccessPolicyListField, string[]>> = {}
+  const overrides: Partial<Record<UIServerAccessPolicyListField, string[]>> & {
+    trustedProxyHops?: number
+  } = {}
   for (const [field, variableName] of Object.entries(
     UI_SERVER_ACCESS_POLICY_ENVIRONMENT_VARIABLES
   ) as [UIServerAccessPolicyListField, string][]) {
@@ -185,6 +195,22 @@ export const applyUIServerAccessPolicyEnvironmentOverrides = (
     if (isNotEmptyArray(entries)) {
       overrides[field] = entries
     }
+  }
+  const trustedProxyHops = environment[UI_SERVER_TRUSTED_PROXY_HOPS_ENVIRONMENT_VARIABLE]?.trim()
+  if (trustedProxyHops != null && trustedProxyHops !== '') {
+    if (!DECIMAL_INTEGER_PATTERN.test(trustedProxyHops)) {
+      throw new BaseError(
+        `${moduleName}: Invalid UI server access policy environment override:\n${formatFieldErrorsSummary(
+          [
+            {
+              message: 'must be a non-negative decimal integer',
+              path: `${UI_SERVER_TRUSTED_PROXY_HOPS_ENVIRONMENT_VARIABLE} '${trustedProxyHops}'`,
+            },
+          ]
+        )}`
+      )
+    }
+    overrides.trustedProxyHops = Number(trustedProxyHops)
   }
   if (isEmpty(overrides)) {
     return accessPolicy
@@ -194,6 +220,12 @@ export const applyUIServerAccessPolicyEnvironmentOverrides = (
   if (!result.success) {
     const fieldErrors: FieldError[] = result.error.issues.map(issue => {
       const [field, index] = issue.path
+      if (field === 'trustedProxyHops' && overrides.trustedProxyHops != null) {
+        return {
+          message: issue.message,
+          path: `${UI_SERVER_TRUSTED_PROXY_HOPS_ENVIRONMENT_VARIABLE} '${overrides.trustedProxyHops.toString()}'`,
+        }
+      }
       const entries = overrides[field as UIServerAccessPolicyListField]
       if (entries == null) {
         return {

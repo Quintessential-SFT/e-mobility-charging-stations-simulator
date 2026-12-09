@@ -523,6 +523,50 @@ await describe('ConfigurationSchema', async () => {
       }
     })
 
+    await it('should accept non-negative integer trustedProxyHops', () => {
+      for (const trustedProxyHops of [0, 1, 2, 32]) {
+        const result = ConfigurationSchema.safeParse(
+          buildMinimalConfiguration({
+            uiServer: {
+              accessPolicy: {
+                trustedProxies: ['192.0.2.0/24'],
+                trustedProxyHops,
+              },
+              enabled: true,
+              type: 'ws',
+            },
+          })
+        )
+        assert.ok(
+          result.success,
+          `Expected trustedProxyHops ${trustedProxyHops.toString()} to be accepted: ${result.success ? '' : JSON.stringify(result.error.issues)}`
+        )
+      }
+    })
+
+    await it('should reject invalid trustedProxyHops values', () => {
+      for (const trustedProxyHops of [-1, 1.5, 33, '2', null]) {
+        const result = ConfigurationSchema.safeParse(
+          buildMinimalConfiguration({
+            uiServer: {
+              accessPolicy: {
+                trustedProxies: ['192.0.2.0/24'],
+                trustedProxyHops,
+              },
+              enabled: true,
+              type: 'ws',
+            },
+          })
+        )
+        assert.ok(!result.success, `Expected ${JSON.stringify(trustedProxyHops)} to be rejected`)
+        assert.ok(
+          result.error.issues.some(
+            i => i.path.join('.') === 'uiServer.accessPolicy.trustedProxyHops'
+          )
+        )
+      }
+    })
+
     await it('should accept IPv4 and IPv6 literals in trustedProxies', () => {
       const result = ConfigurationSchema.safeParse(
         buildMinimalConfiguration({
@@ -623,6 +667,7 @@ await describe('ConfigurationSchema', async () => {
         allowLoopbackProxy: false,
         requireTlsForNonLoopback: true,
         trustedProxies: [],
+        trustedProxyHops: 0,
       })
     })
 

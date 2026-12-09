@@ -21,6 +21,7 @@
     "accessPolicy": {
       "requireTlsForNonLoopback": true,
       "trustedProxies": [],
+      "trustedProxyHops": 0,
       "allowLoopbackProxy": false,
       "allowedHosts": [],
       "allowedOrigins": []

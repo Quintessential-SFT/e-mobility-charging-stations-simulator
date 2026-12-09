@@ -1476,6 +1476,294 @@ await describe('UIServerAccessPolicy', async () => {
     })
   })
 
+  await describe('trusted proxy hops', async () => {
+    const createMultiHopRequest = ({
+      forwarded,
+      remoteAddress = TRUSTED_PROXY_IP,
+      xForwardedFor,
+    }: {
+      forwarded?: string
+      remoteAddress?: string
+      xForwardedFor?: string
+    }): IncomingMessage =>
+      createAccessPolicyRequest({
+        headers: {
+          ...(forwarded != null && { forwarded }),
+          host: GATEWAY_HOST,
+          ...(xForwardedFor != null && { 'x-forwarded-for': xForwardedFor }),
+          'x-forwarded-proto': 'https',
+        },
+        remoteAddress,
+      })
+
+    await it('should keep rejecting multi-hop X-Forwarded-For when trustedProxyHops is unset', () => {
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({ xForwardedFor: '203.0.113.7, 198.51.100.20' }),
+          createGatewayConfigWithTrustedProxy()
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedClient
+      )
+    })
+
+    await it('should keep rejecting multi-hop X-Forwarded-For when trustedProxyHops is 0', () => {
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({ xForwardedFor: '203.0.113.7, 198.51.100.20' }),
+          createGatewayConfigWithTrustedProxy({ trustedProxyHops: 0 })
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedClient
+      )
+    })
+
+    await it('should select the client behind two trusted hops', () => {
+      const decision = evaluate(
+        createMultiHopRequest({ xForwardedFor: '203.0.113.7, 198.51.100.20' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, '203.0.113.7')
+    })
+
+    await it('should select the rightmost entry with a single trusted hop', () => {
+      const decision = evaluate(
+        createMultiHopRequest({ xForwardedFor: '203.0.113.7, 198.51.100.20' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 1 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, '198.51.100.20')
+    })
+
+    await it('should ignore client-supplied entries left of the trusted hops', () => {
+      const decision = evaluate(
+        createMultiHopRequest({
+          xForwardedFor: 'not-an-address, 192.0.2.99, 203.0.113.7, 198.51.100.20',
+        }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, '203.0.113.7')
+    })
+
+    await it('should select the leftmost entry when the list is shorter than trustedProxyHops', () => {
+      const shortList = evaluate(
+        createMultiHopRequest({ xForwardedFor: '203.0.113.7, 198.51.100.20' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 5 })
+      )
+      const singleEntry = evaluate(
+        createMultiHopRequest({ xForwardedFor: '203.0.113.7' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(shortList.allowed, true)
+      assert.strictEqual(shortList.clientAddress, '203.0.113.7')
+      assert.strictEqual(singleEntry.allowed, true)
+      assert.strictEqual(singleEntry.clientAddress, '203.0.113.7')
+    })
+
+    await it('should still deny forwarded headers from an untrusted peer', () => {
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({
+            remoteAddress: '192.0.2.11',
+            xForwardedFor: '203.0.113.7, 198.51.100.20',
+          }),
+          createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+        ),
+        UIServerAccessDenialReason.ForwardedFromUntrustedPeer
+      )
+    })
+
+    await it('should reject empty entries among the trusted hops', () => {
+      const config = createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+
+      expectDenied(
+        evaluate(createMultiHopRequest({ xForwardedFor: '203.0.113.7, ' }), config),
+        UIServerAccessDenialReason.InvalidForwardedClient
+      )
+      expectDenied(
+        evaluate(createMultiHopRequest({ xForwardedFor: ', 198.51.100.20' }), config),
+        UIServerAccessDenialReason.InvalidForwardedClient
+      )
+      expectDenied(
+        evaluate(createMultiHopRequest({ xForwardedFor: ',' }), config),
+        UIServerAccessDenialReason.InvalidForwardedClient
+      )
+    })
+
+    await it('should reject malformed entries among the trusted hops', () => {
+      const config = createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({ xForwardedFor: 'client.example.com, 198.51.100.20' }),
+          config
+        ),
+        UIServerAccessDenialReason.InvalidForwardedClient
+      )
+      expectDenied(
+        evaluate(createMultiHopRequest({ xForwardedFor: '203.0.113.7, edge.example.com' }), config),
+        UIServerAccessDenialReason.InvalidForwardedClient
+      )
+    })
+
+    await it('should treat a hidden client identity among the trusted hops as absent', () => {
+      const decision = evaluate(
+        createMultiHopRequest({ xForwardedFor: 'unknown, 198.51.100.20' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, TRUSTED_PROXY_IP)
+    })
+
+    await it('should strip ports from the selected entry', () => {
+      const decision = evaluate(
+        createMultiHopRequest({ xForwardedFor: '203.0.113.7:51234, [2001:db8::20]:443' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, '203.0.113.7')
+    })
+
+    await it('should still reject X-Forwarded-For together with Forwarded for=', () => {
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({
+            forwarded: 'for=203.0.113.7',
+            xForwardedFor: '203.0.113.7, 198.51.100.20',
+          }),
+          createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedClient
+      )
+    })
+
+    await it('should still reject Forwarded headers with multiple elements', () => {
+      expectDenied(
+        evaluate(
+          createMultiHopRequest({ forwarded: 'for=203.0.113.7, for=198.51.100.20' }),
+          createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedHeader
+      )
+    })
+
+    await it('should apply the hop count to a single-element Forwarded for= parameter', () => {
+      const decision = evaluate(
+        createMultiHopRequest({ forwarded: 'for="[2001:db8::7]:4711"' }),
+        createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+      )
+
+      assert.strictEqual(decision.allowed, true)
+      assert.strictEqual(decision.clientAddress, '2001:db8:0:0:0:0:0:7')
+    })
+
+    await it('should still reject duplicate X-Forwarded-For headers', () => {
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: GATEWAY_HOST,
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-proto': 'https',
+            },
+            rawHeaders: ['X-Forwarded-For', '203.0.113.7', 'X-Forwarded-For', '198.51.100.20'],
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+        ),
+        UIServerAccessDenialReason.DuplicateGatewayHeaders
+      )
+    })
+
+    await it('should keep X-Forwarded-Proto and X-Forwarded-Host single-valued', () => {
+      const config = createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: GATEWAY_HOST,
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-proto': 'https, https',
+            },
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          config
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedProtocol
+      )
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: GATEWAY_HOST,
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-host': `${GATEWAY_HOST}, ${GATEWAY_HOST}`,
+              'x-forwarded-proto': 'https',
+            },
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          config
+        ),
+        UIServerAccessDenialReason.AmbiguousForwardedHost
+      )
+    })
+
+    await it('should apply host, origin and TLS checks behind trusted hops', () => {
+      const config = createGatewayConfigWithTrustedProxy({ trustedProxyHops: 2 })
+
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: 'other.example.com',
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-proto': 'https',
+            },
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          config
+        ),
+        UIServerAccessDenialReason.HostNotAllowed
+      )
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: GATEWAY_HOST,
+              origin: 'https://attacker.example.com',
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-proto': 'https',
+            },
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          config
+        ),
+        UIServerAccessDenialReason.OriginNotAllowed
+      )
+      expectDenied(
+        evaluate(
+          createAccessPolicyRequest({
+            headers: {
+              host: GATEWAY_HOST,
+              'x-forwarded-for': '203.0.113.7, 198.51.100.20',
+              'x-forwarded-proto': 'http',
+            },
+            remoteAddress: TRUSTED_PROXY_IP,
+          }),
+          config
+        ),
+        UIServerAccessDenialReason.ProxyTlsRequired
+      )
+    })
+  })
+
   await describe('per-request memoization', async () => {
     await it('should evaluate the policy only once per request', () => {
       const config = createAccessPolicyConfiguration()

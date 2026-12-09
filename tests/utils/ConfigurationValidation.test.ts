@@ -646,5 +646,66 @@ await describe('ConfigurationValidation', async () => {
         /UI_SERVER_ALLOWED_ORIGINS\[0\] 'https:\/\/ui\.example\.com\/path'/
       )
     })
+
+    await it('should replace trustedProxyHops with a trimmed decimal integer', () => {
+      const overridden = applyUIServerAccessPolicyEnvironmentOverrides(accessPolicy, {
+        UI_SERVER_TRUSTED_PROXY_HOPS: ' 2 ',
+      })
+      assert.strictEqual(overridden?.trustedProxyHops, 2)
+      assert.deepStrictEqual(overridden.trustedProxies, accessPolicy.trustedProxies)
+      assert.strictEqual('trustedProxyHops' in accessPolicy, false)
+    })
+
+    await it('should accept 0 as a trustedProxyHops override', () => {
+      const overridden = applyUIServerAccessPolicyEnvironmentOverrides(
+        { ...accessPolicy, trustedProxyHops: 3 },
+        { UI_SERVER_TRUSTED_PROXY_HOPS: '0' }
+      )
+      assert.strictEqual(overridden?.trustedProxyHops, 0)
+    })
+
+    await it('should ignore an empty or whitespace-only UI_SERVER_TRUSTED_PROXY_HOPS', () => {
+      for (const value of ['', '   ']) {
+        assert.strictEqual(
+          applyUIServerAccessPolicyEnvironmentOverrides(accessPolicy, {
+            UI_SERVER_TRUSTED_PROXY_HOPS: value,
+          }),
+          accessPolicy
+        )
+      }
+    })
+
+    await it('should reject non-integer UI_SERVER_TRUSTED_PROXY_HOPS values naming the variable', () => {
+      for (const value of ['-1', '1.5', 'two', '0x2', '2 3', '+2', '1e2']) {
+        assert.throws(
+          () =>
+            applyUIServerAccessPolicyEnvironmentOverrides(accessPolicy, {
+              UI_SERVER_TRUSTED_PROXY_HOPS: value,
+            }),
+          (error: unknown) => {
+            assert.ok(error instanceof BaseError)
+            assert.match(error.message, /UI_SERVER_TRUSTED_PROXY_HOPS '/)
+            assert.match(error.message, /non-negative decimal integer/)
+            return true
+          },
+          `Expected '${value}' to be rejected`
+        )
+      }
+    })
+
+    await it('should reject UI_SERVER_TRUSTED_PROXY_HOPS values above the maximum', () => {
+      assert.throws(
+        () =>
+          applyUIServerAccessPolicyEnvironmentOverrides(accessPolicy, {
+            UI_SERVER_TRUSTED_PROXY_HOPS: '33',
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof BaseError)
+          assert.match(error.message, /UI_SERVER_TRUSTED_PROXY_HOPS '33'/)
+          assert.match(error.message, /at most 32/)
+          return true
+        }
+      )
+    })
   })
 })
