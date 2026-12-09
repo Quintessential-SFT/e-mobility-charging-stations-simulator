@@ -157,6 +157,8 @@ const evaluateUIServerAccess = (
   const requireTlsForNonLoopback =
     accessPolicy?.requireTlsForNonLoopback ??
     UI_SERVER_ACCESS_POLICY_DEFAULTS.requireTlsForNonLoopback
+  const trustedProxyHops =
+    accessPolicy?.trustedProxyHops ?? UI_SERVER_ACCESS_POLICY_DEFAULTS.trustedProxyHops
   const trustedProxies = getTrustedProxies(uiServerConfiguration, cache)
   const remoteAddress = req.socket.remoteAddress ?? ''
   const remoteAddressIsLoopback = isLoopback(remoteAddress)
@@ -167,7 +169,8 @@ const evaluateUIServerAccess = (
   const forwardedClientAddress = getForwardedClientAddress(
     req,
     remoteAddressIsTrustedProxy,
-    forwarded
+    forwarded,
+    trustedProxyHops
   )
   const forwardedHost = getForwardedHost(req, forwarded)
   const clientAddress =
@@ -226,7 +229,8 @@ const deny = (
 const getForwardedClientAddress = (
   req: IncomingMessage,
   trustedProxy: boolean,
-  forwarded: ParseOutcome<ForwardedParams>
+  forwarded: ParseOutcome<ForwardedParams>,
+  trustedProxyHops: number
 ): ParseOutcome<string> => {
   if (forwarded.kind === 'error') {
     return forwarded
@@ -242,18 +246,61 @@ const getForwardedClientAddress = (
   if (picked.kind !== 'ok') {
     return picked
   }
+  if (trustedProxyHops > 0) {
+    return selectForwardedClientAddress(picked.value, trustedProxyHops)
+  }
   const addresses = splitHeaderList(picked.value)
   if (isEmpty(addresses)) {
     return { kind: 'error', reason: UIServerAccessDenialReason.InvalidForwardedClient }
   }
-  // Multi-hop X-Forwarded-For chains are intentionally rejected: ambiguity in
-  // trust depth would require a CIDR/hop-count model (see proxy-addr
-  // semantics) that is out of scope for this version. Documented in the
-  // README "UI Protocol" section.
+  // Without `trustedProxyHops`, multi-hop X-Forwarded-For chains are
+  // rejected: the trust depth is unknown, so no entry can be attributed to
+  // the client. See `selectForwardedClientAddress` for the opt-in hop count.
   if (addresses.length !== 1) {
     return { kind: 'error', reason: UIServerAccessDenialReason.AmbiguousForwardedClient }
   }
-  const candidate = addresses[0]
+  return parseForwardedClientCandidate(addresses[0])
+}
+
+/**
+ * Select the client address from a forwarded client address list using a
+ * fixed trust depth, with the same semantics as a numeric Express
+ * `trust proxy` setting (`proxy-addr`): the immediate peer counts as the
+ * first trusted hop, and each of the remaining `trustedProxyHops - 1`
+ * trusted proxies appended one entry to the right of the list. The client
+ * is therefore the entry at index `length - trustedProxyHops`. Entries left
+ * of it were supplied by the client or by untrusted intermediaries and are
+ * ignored without being parsed.
+ *
+ * When the list holds fewer entries than `trustedProxyHops`, the leftmost
+ * entry is selected: a client can only lengthen the list by sending its own
+ * header, never shorten it, so a short list means the request entered the
+ * chain at a trusted proxy past the first one and the leftmost entry is the
+ * address that proxy observed.
+ *
+ * The selected entry and every entry right of it (all written by trusted
+ * proxies) must be non-empty IP literals or RFC 7239 hidden identities;
+ * anything else is denied as `invalid-forwarded-client`.
+ * @param value - Raw forwarded client address list (`X-Forwarded-For` value or `Forwarded: for=` parameter)
+ * @param trustedProxyHops - Number of trusted reverse proxies in front of the server, including the immediate peer (at least 1)
+ * @returns The selected client address, `absent` when its identity is hidden, or an error outcome
+ */
+const selectForwardedClientAddress = (
+  value: string,
+  trustedProxyHops: number
+): ParseOutcome<string> => {
+  const entries = value.split(',').map(entry => entry.trim())
+  const clientIndex = Math.max(entries.length - trustedProxyHops, 0)
+  const trustedEntries = entries.slice(clientIndex)
+  for (const entry of trustedEntries) {
+    if (entry === '' || (!isHiddenIdentity(entry) && normalizeIPAddress(entry) == null)) {
+      return { kind: 'error', reason: UIServerAccessDenialReason.InvalidForwardedClient }
+    }
+  }
+  return parseForwardedClientCandidate(trustedEntries[0])
+}
+
+const parseForwardedClientCandidate = (candidate: string): ParseOutcome<string> => {
   if (isHiddenIdentity(candidate)) {
     return ABSENT
   }

@@ -183,6 +183,86 @@ await describe('Configuration', async () => {
     }
   })
 
+  await it('should let UI_SERVER_TRUSTED_PROXY_HOPS replace the access policy hop count', () => {
+    const internals = getConfigurationInternals()
+    const originalData = internals.configurationData
+    const originalValue = env.UI_SERVER_TRUSTED_PROXY_HOPS
+    internals.configurationData = {
+      $schemaVersion: CURRENT_CONFIGURATION_SCHEMA_VERSION,
+      stationTemplateUrls: [],
+      uiServer: {
+        accessPolicy: {
+          trustedProxies: ['198.51.100.10'],
+          trustedProxyHops: 1,
+        },
+      },
+    }
+    env.UI_SERVER_TRUSTED_PROXY_HOPS = '2'
+    resetSectionCache()
+
+    try {
+      const accessPolicy = Configuration.getConfigurationSection<UIServerConfiguration>(
+        ConfigurationSection.uiServer
+      ).accessPolicy
+      assert.strictEqual(accessPolicy?.trustedProxyHops, 2)
+      assert.deepStrictEqual(accessPolicy.trustedProxies, ['198.51.100.10'])
+    } finally {
+      if (originalValue == null) {
+        delete env.UI_SERVER_TRUSTED_PROXY_HOPS
+      } else {
+        env.UI_SERVER_TRUSTED_PROXY_HOPS = originalValue
+      }
+      internals.configurationData = originalData
+      resetSectionCache()
+    }
+  })
+
+  await it('should exit when UI_SERVER_TRUSTED_PROXY_HOPS is invalid', t => {
+    const internals = getConfigurationInternals()
+    const originalData = internals.configurationData
+    const originalValue = env.UI_SERVER_TRUSTED_PROXY_HOPS
+    const exitSignal = new Error('process.exit called')
+    const exitMock = t.mock.method(process, 'exit', () => {
+      throw exitSignal
+    })
+    const consoleErrorMock = t.mock.method(console, 'error', () => undefined)
+    internals.configurationData = {
+      $schemaVersion: CURRENT_CONFIGURATION_SCHEMA_VERSION,
+      stationTemplateUrls: [],
+      uiServer: {
+        accessPolicy: {
+          trustedProxies: ['198.51.100.10'],
+        },
+      },
+    }
+    env.UI_SERVER_TRUSTED_PROXY_HOPS = 'two'
+    resetSectionCache()
+
+    try {
+      assert.throws(
+        () =>
+          Configuration.getConfigurationSection<UIServerConfiguration>(
+            ConfigurationSection.uiServer
+          ),
+        exitSignal
+      )
+      assert.strictEqual(exitMock.mock.callCount(), 1)
+      assert.deepStrictEqual(exitMock.mock.calls[0].arguments, [1])
+      assert.match(
+        String(consoleErrorMock.mock.calls[0].arguments[0]),
+        /UI_SERVER_TRUSTED_PROXY_HOPS 'two'/
+      )
+    } finally {
+      if (originalValue == null) {
+        delete env.UI_SERVER_TRUSTED_PROXY_HOPS
+      } else {
+        env.UI_SERVER_TRUSTED_PROXY_HOPS = originalValue
+      }
+      internals.configurationData = originalData
+      resetSectionCache()
+    }
+  })
+
   await it('should return performance storage configuration', () => {
     const storage = Configuration.getConfigurationSection<StorageConfiguration>(
       ConfigurationSection.performanceStorage

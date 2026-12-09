@@ -178,12 +178,20 @@ const UIServerAuthenticationSchema = z
     }
   })
 
+/**
+ * Upper bound for `uiServer.accessPolicy.trustedProxyHops`. Real reverse
+ * proxy chains are a handful of hops long; the bound only rejects obvious
+ * misconfigurations.
+ */
+export const MAX_TRUSTED_PROXY_HOPS = 32
+
 export const UI_SERVER_ACCESS_POLICY_DEFAULTS = {
   allowedHosts: [],
   allowedOrigins: [],
   allowLoopbackProxy: false,
   requireTlsForNonLoopback: true,
   trustedProxies: [],
+  trustedProxyHops: 0,
 } as const
 
 /**
@@ -197,6 +205,14 @@ export const UI_SERVER_ACCESS_POLICY_ENVIRONMENT_VARIABLES = {
   allowedOrigins: 'UI_SERVER_ALLOWED_ORIGINS',
   trustedProxies: 'UI_SERVER_TRUSTED_PROXIES',
 } as const
+
+/**
+ * Environment variable overriding `uiServer.accessPolicy.trustedProxyHops`.
+ * Holds a non-negative decimal integer; when set and non-empty, it replaces
+ * the configured value and is validated with the same rules as the
+ * configuration file.
+ */
+export const UI_SERVER_TRUSTED_PROXY_HOPS_ENVIRONMENT_VARIABLE = 'UI_SERVER_TRUSTED_PROXY_HOPS'
 
 export const UIServerAccessPolicySchema = z
   .object({
@@ -232,6 +248,14 @@ export const UIServerAccessPolicySchema = z
             'must be an IPv4 or IPv6 literal or a CIDR range with a valid prefix (e.g. 192.0.2.10, 192.0.2.0/24, 2001:db8::/32); hostnames and brackets are not supported',
         })
       )
+      .optional(),
+    trustedProxyHops: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MAX_TRUSTED_PROXY_HOPS, {
+        message: `must be at most ${MAX_TRUSTED_PROXY_HOPS.toString()}`,
+      })
       .optional(),
   })
   .strict()
